@@ -343,3 +343,60 @@ asyncio.run(run())
 """,
         tmp_path,
     )
+
+
+@pytest.mark.parametrize("tracking_uri", ["databricks", "databricks://"])
+def test_databricks_uris_use_remote_tracing_safeguards(tmp_path: Path, tracking_uri: str) -> None:
+    _run_sdk(
+        r"""
+import asyncio
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
+import mlflow
+from penguiflow.llm.tracing import _mlflow_resolution, finish_mlflow_spans, prepare_mlflow, safe_mlflow_span
+
+mlflow.set_tracking_uri(sys.argv[1])
+experiment_id = mlflow.set_experiment("databricks-safeguards").experiment_id
+
+async def run():
+    # Exercise remote handling without contacting a Databricks workspace.
+    tracking = SimpleNamespace(
+        get_tracking_uri=lambda: TRACKING_URI,
+        get_current_active_span=mlflow.get_current_active_span,
+        start_span_no_context=mlflow.start_span_no_context,
+    )
+    release_lookup = threading.Event()
+
+    def slow_lookup():
+        release_lookup.wait()
+        return experiment_id
+
+    with patch("mlflow.tracking.fluent._get_experiment_id", side_effect=slow_lookup):
+        try:
+            await asyncio.wait_for(prepare_mlflow(tracking), timeout=1)
+            with safe_mlflow_span(tracking, name="pending", span_type="LLM") as span:
+                assert span is None
+        finally:
+            release_lookup.set()
+        await asyncio.wait_for(asyncio.wrap_future(_mlflow_resolution(tracking).future), timeout=1)
+
+    closing_threads = []
+
+    def record_close(**kwargs):
+        closing_threads.append(threading.get_ident())
+
+    with mlflow.start_span(name="application") as parent:
+        with patch("mlflow.entities.LiveSpan.end", side_effect=record_close):
+            with safe_mlflow_span(tracking, name="child", span_type="LLM") as child:
+                assert child is not None
+                assert child.trace_id == parent.trace_id
+            await asyncio.wait_for(finish_mlflow_spans(tracking), timeout=1)
+    assert len(closing_threads) == 1
+    assert closing_threads[0] != threading.get_ident()
+
+asyncio.run(run())
+""".replace("TRACKING_URI", repr(tracking_uri)),
+        tmp_path,
+    )

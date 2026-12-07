@@ -81,6 +81,11 @@ _mlflow_resolutions: dict[tuple[Any, ...], _MlflowResolution] = {}
 _mlflow_resolution_lock = Lock()
 
 
+def _is_remote_tracking_uri(tracking_uri: str) -> bool:
+    # MLflow accepts the bare Databricks alias even though it has no URI scheme.
+    return tracking_uri == "databricks" or urlparse(tracking_uri).scheme not in {"", "file", "sqlite"}
+
+
 def _mlflow_resolution(mlflow: Any) -> _MlflowResolution:
     fluent = sys.modules.get("mlflow.tracking.fluent")
     provider = sys.modules.get("mlflow.tracing.provider")
@@ -100,7 +105,7 @@ def _mlflow_resolution(mlflow: Any) -> _MlflowResolution:
         resolution = _mlflow_resolutions.get(key)
         if resolution is not None:
             return resolution
-        resolution = _MlflowResolution(Future(), remote=urlparse(key[1]).scheme not in {"", "file", "sqlite"})
+        resolution = _MlflowResolution(Future(), remote=_is_remote_tracking_uri(key[1]))
         _mlflow_resolutions[key] = resolution
 
     def resolve() -> None:
@@ -172,7 +177,7 @@ def safe_mlflow_span(mlflow: Any, *, name: str, span_type: str) -> Iterator[Any 
                 if not resolution.remote or reserved:
                     kwargs["experiment_id"] = resolution.future.result().experiment_id
                     span = mlflow.start_span_no_context(**kwargs)
-        elif closer is None and urlparse(mlflow.get_tracking_uri()).scheme not in {"", "file", "sqlite"}:
+        elif closer is None and _is_remote_tracking_uri(mlflow.get_tracking_uri()):
             resolution = _mlflow_resolution(mlflow)
             reserved = resolution.slots.acquire(blocking=False)
             if reserved:
