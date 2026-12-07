@@ -224,7 +224,7 @@ def http_servers(tmp_path_factory: pytest.TempPathFactory):
 _CLIENT = r"""
 import asyncio
 import faulthandler
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import json
 import os
 import sys
@@ -294,39 +294,47 @@ async def run():
         # Wait for one background initialization, without replacing its implementation.
         await asyncio.sleep(1)
     control(config["scenario"])
-    ticks = []
-    async def heartbeat():
+
+    async def heartbeat(ticks):
         while True:
             ticks.append(time.monotonic())
             await asyncio.sleep(0.005)
-    beat = asyncio.create_task(heartbeat())
-    await asyncio.sleep(0)
+
     durations = []
+    gaps = []
     solo = (NativeLLMAdapter("gpt-4o-mini", api_key="local-test-only", base_url=config["provider"],
                             transport="native", streaming_enabled=False, json_schema_mode=False)
             if config["scenario"].startswith("standalone_native") else make_client()) if standalone else None
     for _ in range(3):
-        started = time.monotonic()
         with mlflow.start_span(name="application") if application_owned else nullcontext() as application:
-            if standalone:
-                trace_ids.add(application.trace_id)
-                if config["scenario"] == "standalone_native_tools":
-                    result = await solo.complete_with_tools(messages=[{"role": "user", "content": "value"}], tools=[])
-                    assert result.content and result.cost > 0
+            # Measure PenguiFlow inside the application span. MLflow may upload that span synchronously on exit.
+            started = time.monotonic()
+            ticks = [started]
+            beat = asyncio.create_task(heartbeat(ticks))
+            try:
+                if standalone:
+                    trace_ids.add(application.trace_id)
+                    if config["scenario"] == "standalone_native_tools":
+                        result = await solo.complete_with_tools(
+                            messages=[{"role": "user", "content": "value"}], tools=[]
+                        )
+                        assert result.content and result.cost > 0
+                    else:
+                        content, cost = await solo.complete(messages=[{"role": "user", "content": "value"}])
+                        assert content and cost > 0
                 else:
-                    content, cost = await solo.complete(messages=[{"role": "user", "content": "value"}])
-                    assert content and cost > 0
-            else:
-                finish = await asyncio.wait_for(planner.run("look up value"), timeout=5)
-                assert finish.reason == "answer_complete", finish
-        durations.append(time.monotonic() - started)
+                    finish = await asyncio.wait_for(planner.run("look up value"), timeout=5)
+                    assert finish.reason == "answer_complete", finish
+            finally:
+                finished = time.monotonic()
+                ticks.append(finished)
+                beat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await beat
+            durations.append(finished - started)
+            gaps.append(max(b - a for a, b in zip(ticks, ticks[1:])))
         await asyncio.sleep(0.05)
-    beat.cancel()
-    try:
-        await beat
-    except asyncio.CancelledError:
-        pass
-    gap = max(b - a for a, b in zip(ticks, ticks[1:]))
+    gap = max(gaps)
     assert max(durations) < 2, durations
     assert gap < 0.25, gap
     control("healthy")
@@ -334,7 +342,7 @@ async def run():
 
 result = asyncio.run(run())
 if config["scenario"] == "healthy" or application_owned:
-    # Root export is intentionally asynchronous: poll persisted server state outside the loop.
+    # Poll persisted traces outside the loop so pending async exports have time to finish.
     assert result["trace_ids"], result
     deadline = time.monotonic() + 15
     stored = []
