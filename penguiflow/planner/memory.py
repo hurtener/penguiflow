@@ -16,6 +16,8 @@ from enum import Enum
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
+from .._tracing_context import detached_trace_context
+
 logger = logging.getLogger("penguiflow.planner")
 
 
@@ -647,7 +649,7 @@ class DefaultShortTermMemory:
             return
         if not self._pending:
             return
-        self._summarize_task = asyncio.create_task(self._run_summarization())
+        self._summarize_task = asyncio.create_task(self._run_summarization(), context=detached_trace_context())
 
     def _maybe_schedule_degraded_recovery_locked(self) -> None:
         if not self._backlog:
@@ -658,7 +660,7 @@ class DefaultShortTermMemory:
         if self._summarize_task is not None and not self._summarize_task.done():
             return
         self._last_degraded_attempt_ts = now
-        self._summarize_task = asyncio.create_task(self._run_recovery())
+        self._summarize_task = asyncio.create_task(self._run_recovery(), context=detached_trace_context())
 
     async def _run_summarization(self) -> None:
         await self._run_summarization_impl(recovering=False)
